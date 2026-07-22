@@ -4,11 +4,14 @@ import urllib.request
 import sqlite3
 import json
 import time
+import math
+from collections import defaultdict
 import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
 import torch.optim as optim
+from sklearn.model_selection import train_test_split
 from database import get_db_connection, init_db, add_training_log, hash_password
 from model import GraphSAGEModel
 
@@ -212,6 +215,33 @@ def build_mappings_and_features():
         "num_genres": len(genres_list)
     }, movie_genres_matrix
 
+def compute_rmse(preds, targets):
+    return float(torch.sqrt(torch.mean((preds - targets) ** 2)).item())
+
+def compute_ranking_metrics(user_ids, preds, targets, k=10, relevance_threshold=4.0):
+    """
+    Precision@K / Recall@K computed per-user over their held-out test ratings:
+    rank a user's test movies by predicted score, check how many of the
+    top-K are "relevant" (true rating >= relevance_threshold).
+    """
+    user_items = defaultdict(list)
+    for u, p, t in zip(user_ids.tolist(), preds.tolist(), targets.tolist()):
+        user_items[u].append((p, t))
+
+    precisions, recalls = [], []
+    for items in user_items.values():
+        num_relevant_total = sum(1 for (_, t) in items if t >= relevance_threshold)
+        if num_relevant_total == 0:
+            continue
+        top_k = sorted(items, key=lambda x: x[0], reverse=True)[:k]
+        num_relevant_topk = sum(1 for (_, t) in top_k if t >= relevance_threshold)
+        precisions.append(num_relevant_topk / min(k, len(items)))
+        recalls.append(num_relevant_topk / num_relevant_total)
+
+    precision_at_k = float(np.mean(precisions)) if precisions else 0.0
+    recall_at_k = float(np.mean(recalls)) if recalls else 0.0
+    return precision_at_k, recall_at_k
+
 def train_model(epochs=15, batch_size=512, lr=0.01, embedding_dim=64):
     start_time = time.strftime("%Y-%m-%d %H:%M:%S")
     add_training_log(start_time, "running", loss=None, metrics="Training started...")
@@ -245,32 +275,47 @@ def train_model(epochs=15, batch_size=512, lr=0.01, embedding_dim=64):
             raise Exception("No active user ratings found in database. Cannot train.")
             
         print(f"Training on {len(ratings_rows)} active ratings.")
-        
-        # Build rating tensors
-        train_users = []
-        train_movies = []
-        train_ratings = []
-        
+
+        # Build rating tuples (user_idx, movie_idx, rating)
+        all_users, all_movies, all_ratings = [], [], []
         for r in ratings_rows:
             uid = r["user_id"]
             mid = r["movie_id"]
             if uid in user_to_idx and mid in movie_to_idx:
-                train_users.append(user_to_idx[uid])
-                train_movies.append(movie_to_idx[mid])
-                train_ratings.append(r["rating"])
-                
+                all_users.append(user_to_idx[uid])
+                all_movies.append(movie_to_idx[mid])
+                all_ratings.append(r["rating"])
+
+        # Held-out 90/10 split for evaluation (RMSE, Precision@K, Recall@K).
+        # Only TRAIN interactions are used to build GNN message-passing edges,
+        # so no test information leaks into the node embeddings.
+        indices = np.arange(len(all_users))
+        train_idx, test_idx = train_test_split(indices, test_size=0.1, random_state=42)
+
+        train_users = [all_users[i] for i in train_idx]
+        train_movies = [all_movies[i] for i in train_idx]
+        train_ratings = [all_ratings[i] for i in train_idx]
+
+        test_users = [all_users[i] for i in test_idx]
+        test_movies = [all_movies[i] for i in test_idx]
+        test_ratings = [all_ratings[i] for i in test_idx]
+
         user_tensor = torch.tensor(train_users, dtype=torch.long)
         movie_tensor = torch.tensor(train_movies, dtype=torch.long)
         rating_tensor = torch.tensor(train_ratings, dtype=torch.float32)
-        
-        # Build GNN Edges (all rating interactions)
+
+        test_user_tensor = torch.tensor(test_users, dtype=torch.long)
+        test_movie_tensor = torch.tensor(test_movies, dtype=torch.long)
+        test_rating_tensor = torch.tensor(test_ratings, dtype=torch.float32)
+
+        # Build GNN Edges (train interactions only)
         user_to_movie_edges = torch.stack([user_tensor, movie_tensor], dim=0) # [2, E]
         movie_to_user_edges = torch.stack([movie_tensor, user_tensor], dim=0) # [2, E]
-        
+
         # Device
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         print(f"Training on device: {device}")
-        
+
         # Transfer data to device
         movie_genres_tensor = torch.tensor(movie_genres_np, dtype=torch.float32).to(device)
         user_to_movie_edges = user_to_movie_edges.to(device)
@@ -278,7 +323,10 @@ def train_model(epochs=15, batch_size=512, lr=0.01, embedding_dim=64):
         user_tensor = user_tensor.to(device)
         movie_tensor = movie_tensor.to(device)
         rating_tensor = rating_tensor.to(device)
-        
+        test_user_tensor = test_user_tensor.to(device)
+        test_movie_tensor = test_movie_tensor.to(device)
+        test_rating_tensor = test_rating_tensor.to(device)
+
         # Initialize model
         model = GraphSAGEModel(
             num_users=len(user_to_idx),
@@ -286,12 +334,12 @@ def train_model(epochs=15, batch_size=512, lr=0.01, embedding_dim=64):
             num_genres=mappings["num_genres"],
             embedding_dim=embedding_dim
         ).to(device)
-        
+
         optimizer = optim.Adam(model.parameters(), lr=lr, weight_decay=1e-4)
         criterion = nn.MSELoss()
-        
+
         dataset_size = len(train_users)
-        
+
         # Training loop
         model.train()
         epoch_losses = []
@@ -299,34 +347,34 @@ def train_model(epochs=15, batch_size=512, lr=0.01, embedding_dim=64):
             permutation = torch.randperm(dataset_size)
             epoch_loss = 0.0
             num_batches = 0
-            
+
             for i in range(0, dataset_size, batch_size):
                 indices = permutation[i:i + batch_size]
                 batch_users = user_tensor[indices]
                 batch_movies = movie_tensor[indices]
                 batch_ratings = rating_tensor[indices]
-                
+
                 optimizer.zero_grad()
                 pred, _, _ = model(
-                    batch_users, 
-                    batch_movies, 
-                    movie_genres_tensor, 
-                    user_to_movie_edges, 
+                    batch_users,
+                    batch_movies,
+                    movie_genres_tensor,
+                    user_to_movie_edges,
                     movie_to_user_edges
                 )
-                
+
                 loss = criterion(pred, batch_ratings)
                 loss.backward()
                 optimizer.step()
-                
+
                 epoch_loss += loss.item()
                 num_batches += 1
-                
+
             mean_loss = epoch_loss / num_batches
             epoch_losses.append(mean_loss)
             print(f"Epoch {epoch+1}/{epochs} | Loss: {mean_loss:.4f}")
-            
-        # Get final embeddings and save
+
+        # Get final embeddings and evaluate on the held-out test split
         model.eval()
         with torch.no_grad():
             _, final_user_emb, final_movie_emb = model(
@@ -336,7 +384,21 @@ def train_model(epochs=15, batch_size=512, lr=0.01, embedding_dim=64):
                 user_to_movie_edges,
                 movie_to_user_edges
             )
-            
+
+            test_preds, _, _ = model(
+                test_user_tensor,
+                test_movie_tensor,
+                movie_genres_tensor,
+                user_to_movie_edges,
+                movie_to_user_edges
+            )
+
+        test_rmse = compute_rmse(test_preds, test_rating_tensor)
+        precision_at_10, recall_at_10 = compute_ranking_metrics(
+            test_user_tensor.cpu(), test_preds.cpu(), test_rating_tensor.cpu(), k=10
+        )
+        print(f"Test RMSE: {test_rmse:.4f} | Precision@10: {precision_at_10:.4f} | Recall@10: {recall_at_10:.4f}")
+
         # Save checkpoints
         checkpoint = {
             "model_state_dict": model.state_dict(),
@@ -344,23 +406,28 @@ def train_model(epochs=15, batch_size=512, lr=0.01, embedding_dim=64):
             "movie_embeddings": final_movie_emb.cpu().numpy().tolist(),
         }
         torch.save(model.state_dict(), MODEL_PATH)
-        
+
         # Write embeddings and metadata to mappings
         mappings["user_embeddings"] = checkpoint["user_embeddings"]
         mappings["movie_embeddings"] = checkpoint["movie_embeddings"]
         with open(MAPPINGS_PATH, "w") as f:
             json.dump(mappings, f)
-            
+
         # Record training metrics
         metrics = {
             "final_epoch_loss": float(epoch_losses[-1]),
             "num_epochs": epochs,
             "total_ratings": len(ratings_rows),
+            "train_ratings": len(train_users),
+            "test_ratings": len(test_users),
             "num_users": len(user_to_idx),
             "num_movies": len(movie_to_idx),
+            "test_rmse": test_rmse,
+            "precision_at_10": precision_at_10,
+            "recall_at_10": recall_at_10,
             "device": str(device)
         }
-        
+
         # Mark all ratings in database as trained
         conn = get_db_connection()
         cursor = conn.cursor()
